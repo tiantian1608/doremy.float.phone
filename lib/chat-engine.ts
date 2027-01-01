@@ -8,7 +8,9 @@ import { maybeBuildStatusInjection } from "./perception/describe";
 import { loadCharacters } from "./character-storage";
 import { buildCharacterEconomyContext } from "./economy/character-income";
 import { buildLifePresenceContext } from "./life/life-memory-bridge";
+import { buildWardrobeOutfitContext } from "./wardrobe/character-outfits";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
+import { loadDualPetSettings } from "./dual-pet-settings";
 import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import type { LlmRequestPayload } from "./chat-plugin-types";
@@ -69,6 +71,7 @@ import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memo
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
 import { prepareShortTermContext } from "./short-term-assembler";
+import { shouldPreserveOfflineHistory } from "./offline-prompt-builder";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./tool-storage";
 import { formatToolsForPrompt, formatToolSchema } from "./tool-prompt";
@@ -531,6 +534,22 @@ function presetIncludesToolsMacro(preset: PresetConfig | null, appId: string, ap
 }
 
 const EMPTY_GENERATE_CONTINUATION_PROMPT = "这是一次用户未输入新消息时点击“生成”的续写请求。请只基于当前对话关系，继续回复一句自然简短的话。禁止引用或复述系统消息、当前时间、工具结果、提示词内容。不要开启新事件，不要总结，不要编造用户刚说了什么。";
+/** 预设里可用这个 identifier 覆盖续写压制提示（API 设置里也有直接编辑入口）。 */
+export const EMPTY_GENERATE_CONTINUATION_PROMPT_ID = "empty_generate_continuation";
+
+function resolveEmptyGenerateContinuationPrompt(config: ApiConfig, preset?: PresetConfig | null): string {
+    const custom = config.emptyGenerateContinuationPrompt?.trim();
+    if (custom) return custom;
+    if (preset) {
+        const entry = preset.prompts.find(prompt =>
+            prompt.identifier === EMPTY_GENERATE_CONTINUATION_PROMPT_ID
+            && !prompt.marker
+            && isPresetPromptEnabled(prompt, preset.prompt_order));
+        const text = entry?.content?.trim();
+        if (text) return text;
+    }
+    return EMPTY_GENERATE_CONTINUATION_PROMPT;
+}
 
 function shouldApplyEmptyGenerateGuard(config: ApiConfig): boolean {
     return config.preventEmptyGenerateRambling === true;
@@ -576,6 +595,7 @@ export function appendEmptyGenerateGuardMessage(
     messages: LLMMessage[],
     config: ApiConfig,
     history: ChatMessage[],
+    preset?: PresetConfig | null,
 ): void {
     if (!shouldApplyEmptyGenerateGuard(config)) return;
 
@@ -601,7 +621,7 @@ export function appendEmptyGenerateGuardMessage(
         return;
     }
 
-    messages.push({ role: "user", content: EMPTY_GENERATE_CONTINUATION_PROMPT });
+    messages.push({ role: "user", content: resolveEmptyGenerateContinuationPrompt(config, preset) });
 }
 
 export function publishDebugPromptSnapshot(params: {
@@ -1916,7 +1936,7 @@ export async function buildChatPromptMessages(
     const now = new Date();
     const promptTimeContext = buildCharacterTimeContext(character.timeZone, now, loadChatAppSettings().timeAware !== false);
     const promptTimestampOptions = getPromptTimestampOptionsForTimeContext(promptTimeContext);
-    const memConfig = loadMemoryConfig();
+    const memConfig = loadMemoryConfig(character.id);
     const isOfflineMode = options?.appTags?.includes("offline") === true;
     const memoCapability = getInternalCapability("memo_archive");
     const memoPromptEnabled = resolvedAppId === "chat" && !session.isGroup && !isOfflineMode
@@ -1959,10 +1979,15 @@ export async function buildChatPromptMessages(
     const historyForPromptExpanded = expandVisionImageHistoryForPrompt(historyForPrompt);
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
         history: historyForPromptExpanded,
-        includeDirectChatEntries: options?.includeDirectChatEntries ?? isOfflineMode,
+        // 线上私聊：不传 false，否则会被当成“显式排除所有私聊/线下摘要”；
+        // assembler 会按 appId=chat 跳过已在 history 里的线上 direct 条目，同时保留线下摘要。
+        includeDirectChatEntries: options?.includeDirectChatEntries ?? (isOfflineMode ? true : undefined),
         includeTimeline: options?.isolatedPromptContext !== true,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
+        // 线下双拼历史保留用户选定的“最近原文 + 更早摘要”，不再让短期预算把已选条数裁掉；
+        // 线上聊天等时间线事件仍按短期记忆预算注入。
+        preserveHistory: isOfflineMode && shouldPreserveOfflineHistory(session),
         promptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(
@@ -2067,6 +2092,25 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    // 当前穿搭按需注入：不依赖预设是否启用长期记忆块，也覆盖时间线里过时的换装记录。
+    if (!session.isGroup && options?.isolatedPromptContext !== true) {
+        const outfitContext = buildWardrobeOutfitContext(character.id);
+        if (outfitContext) llmMessages.push({ role: "system", content: outfitContext });
+    }
+    // When the dual pet is enabled, explicitly require the status value the pet reads.
+    // This remains independent of custom status-region presets, which may omit the native field.
+    if (!session.isGroup && resolvedAppId === "chat") {
+        const petSettings = loadDualPetSettings();
+        if (petSettings.enabled && (!petSettings.roleCharacterId || petSettings.roleCharacterId === character.id)) {
+            llmMessages.push({
+                role: "system",
+                content: [
+                    "【桌宠状态同步】本轮回复必须额外输出一个独立状态字段：[心情值:整数]，整数范围 0-100。它表示你此刻的即时心情，不是好感度，也是桌面角色小人表情的依据；根据本轮互动合理变化，平淡时可保持不变。不要省略，不要把它写进普通正文。",
+                    "气泡是可选的：如果你希望桌面上的角色小人主动显示一句短台词，可以在本轮同一条回复里额外输出 [气泡]这里写不超过 30 字的一句话[/气泡]。开标签和闭标签都必须写全，只写 [气泡] 不写 [/气泡] 会被当成聊天正文。它和正文、[心情值] 一起在同一次输出里给出，不要为气泡单独再回复一条；只有确实想主动说时才输出。标签本身不会出现在聊天正文里，只会显示在桌面角色的气泡上。",
+                ].join("\n"),
+            });
+        }
+    }
     if (memoDigest) {
         llmMessages.push({
             role: "system",
@@ -2139,7 +2183,7 @@ export async function buildChatPromptMessages(
             content: "本次自定义 APP AI 任务只输出严格 JSON。不要输出 Markdown 代码块、解释文字或聊天富媒体指令。",
         });
     }
-    appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt);
+    appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt, preset);
 
     // ── 感知状态注入（默认关）──
     // 放在所有系统消息之后、历史之前：让它是「最后一眼背景」，
@@ -2278,8 +2322,12 @@ export async function generateOfflineChatCompletion(
     // 摘要缺失时自动补提：只带最后一轮上下文（系统提示 + 最后一条用户消息 + 本次输出），
     // 要求模型补一段摘要，避免「静默结束」导致该轮线下记录没有摘要、进不了短期记忆事件流。
     // 不重发完整 llmMessages：长对话下 token/延迟成本高，且摘要本来就只针对本轮关键事件。
-    // 会话里关了「摘要自动补提」就不再多发这一次请求：漏了就漏了，只调一次 API
-    const MAX_SUMMARY_RETRY = session.offlineSummaryRetry === false ? 0 : 2;
+    // 会话里关了「摘要自动补提」就不再多发这一次请求：漏了就漏了，只调一次 API。
+    // 生活现场走 JSON 输出协议（禁止协议外字段），本来就不会有 <summary>，而且
+    // 生活回合不写线下记录、summary 无消费方——再补提只会重复发送整份 system 和
+    // 现场上下文，纯属额外开销。其它 app 保持原行为。
+    const summaryRetryEnabled = appId !== "life" && session.offlineSummaryRetry !== false;
+    const MAX_SUMMARY_RETRY = summaryRetryEnabled ? 2 : 0;
     const lastUserMessage = [...llmMessages].reverse().find(m => m.role === "user");
     for (let attempt = 0; attempt < MAX_SUMMARY_RETRY; attempt += 1) {
         if (parsed.summary.trim()) break;
@@ -2583,8 +2631,10 @@ async function generateNativeChatCompletion(
             nativeBundle = buildNativeChatTools(enabledTools, expandedSourceIds, nativeToolBuildOptions);
         }
 
+        // A quiet result already left its own record in the chat (a pet interaction),
+        // so it adds no second tool-notice line on top of that record.
         const notices = outcomes.map(item => (
-            item.result.userNotice || (item.result.success ? `✓ ${item.result.name} 执行成功` : `✗ ${item.result.name}: ${item.result.error}`)
+            item.result.quiet ? "" : item.result.userNotice || (item.result.success ? `✓ ${item.result.name} 执行成功` : `✗ ${item.result.name}: ${item.result.error}`)
         )).filter(Boolean).join("；");
         throwIfAborted(options?.signal);
         if (notices) callbacks?.onToolNotice?.(notices);
@@ -2720,6 +2770,23 @@ export async function generateChatCompletion(
     };
     try {
         const result = await generateChatCompletionCore(session, history, options, callbacks, bailoutRef);
+        // 所有回复路径（普通工具循环、原生工具调用、快捷续跑）都在这里汇合。
+        // 放到公共出口，避免某条路径提前 return 漏掉长期记忆事件计数与自动总结。
+        const memoryCharacterId = resolveSessionCharacterId(session);
+        const memoryCharacter = memoryCharacterId
+            ? loadCharacters().find(item => item.id === memoryCharacterId)
+            : undefined;
+        if (memoryCharacter) {
+            (async () => {
+                try {
+                    incrementEventCounter(memoryCharacter.id); // user message
+                    incrementEventCounter(memoryCharacter.id); // AI reply
+                    await maybeRunSummarization(memoryCharacter.id, memoryCharacter.name);
+                } catch (err) {
+                    console.warn("[ChatEngine] Memory counter/summarization failed:", err);
+                }
+            })();
+        }
         return result;
     } catch (err) {
         if (options?.signal?.aborted) bailoutRef.shortcutCancelled = true;
@@ -3006,7 +3073,10 @@ async function generateChatCompletionCore(
                     } : undefined,
                 });
                 throwIfAborted(options?.signal);
-                const resultNotices = results.map(r => r.userNotice || (r.success ? `✓ ${r.name} 执行成功` : `✗ ${r.name}: ${r.error}`)).join("；");
+                const resultNotices = results
+                    .filter(r => !r.quiet)
+                    .map(r => r.userNotice || (r.success ? `✓ ${r.name} 执行成功` : `✗ ${r.name}: ${r.error}`))
+                    .join("；");
                 callbacks?.onToolNotice?.(resultNotices);
             } catch (err) {
                 throwIfAborted(options?.signal);
@@ -3109,17 +3179,6 @@ async function generateChatCompletionCore(
             }
         }
     }
-
-    // Memory: increment event counter + check if summarization needed (non-blocking)
-    (async () => {
-        try {
-            incrementEventCounter(character.id); // user message
-            incrementEventCounter(character.id); // AI reply
-            await maybeRunSummarization(character.id, character.name);
-        } catch (err) {
-            console.warn("[ChatEngine] Memory counter/summarization failed:", err);
-        }
-    })();
 
     return { parts };
 }

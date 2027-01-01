@@ -7,9 +7,18 @@ import { TextExpandModal } from "@/components/ui/modal";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { StoryPaginationManager, type StoryBranchCreateInput } from "@/components/story/story-pagination-manager";
 import { downloadFile } from "@/lib/download-utils";
+import {
+  createStorySettingsTemplate,
+  deleteStorySettingsTemplate,
+  loadStorySettingsTemplates,
+  snapshotStorySettings,
+  updateStorySettingsTemplate,
+  type StorySettingsTemplate,
+} from "@/lib/story-settings-templates";
 import type { Character } from "@/lib/character-types";
 import type { PresetConfig } from "@/lib/settings-types";
 import type { StoryCharacterSettings, StoryGroup, StoryProseStyleScheme, StoryQuickInputScheme, StorySchemeRepository, StorySession, StoryTailScheme, StoryUiPrefs } from "@/lib/story-storage";
+import { DEFAULT_STORY_HISTORY_RAW_LIMIT, MAX_STORY_HISTORY_RAW_LIMIT, normalizeStoryHistoryRawLimit } from "@/lib/story-history-limit";
 import {
   STORY_DEFAULT_STATUS_RENDER,
   STORY_DEFAULT_THEATER_RENDER,
@@ -55,6 +64,22 @@ type StorySettingsPageProps = {
   onRebuildCache: () => void;
 };
 
+const PERSPECTIVE_LABELS: Record<string, string> = { second: "第二人称", third: "第三人称", username: "用户名" };
+
+function describeTemplate(template: StorySettingsTemplate): string {
+  const settings = template.settings;
+  const parts = [
+    `${settings.minChars ?? 800}–${settings.maxChars ?? 1500} 字`,
+    PERSPECTIVE_LABELS[settings.userPerspective || "second"] || "第二人称",
+    settings.presetName || "默认剧情",
+  ];
+  const entries = settings.customPromptEntries?.filter((entry) => entry.enabled && entry.content.trim()).length || 0;
+  if (entries) parts.push(`${entries} 条专属条目`);
+  if (settings.enabledPresetPromptIds) parts.push(`大预设 ${settings.enabledPresetPromptIds.length} 条`);
+  if (settings.extraPrompt?.trim()) parts.push("有额外要求");
+  return parts.join(" · ");
+}
+
 function normalizeSettings(value: StoryCharacterSettings, repo: StorySchemeRepository): StoryCharacterSettings {
   return {
     ...value,
@@ -62,6 +87,9 @@ function normalizeSettings(value: StoryCharacterSettings, repo: StorySchemeRepos
     minChars: value.minChars ?? 800,
     maxChars: value.maxChars ?? 1500,
     userPerspective: value.userPerspective || "second",
+    storyHistoryMode: value.storyHistoryMode === "memory" ? "memory" : "raw",
+    storyHistoryRawLimit: normalizeStoryHistoryRawLimit(value.storyHistoryRawLimit),
+    storyHistoryTokenBudget: Math.round(Math.min(1_000_000, Math.max(0, Number(value.storyHistoryTokenBudget) || 0))),
     // 启用选择超出仓库范围时回落：旧 id → 按旧文风名匹配 → 首个方案
     activeProseStyleSchemeId: repo.proseStyleSchemes.some((item) => item.id === value.activeProseStyleSchemeId)
       ? value.activeProseStyleSchemeId
@@ -131,6 +159,72 @@ function ProseStyleEditor({
         />
       ) : null}
     </div>
+  );
+}
+
+function StoryHistoryRawLimitInput({ value, onCommit }: { value: number; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setDraft(String(value));
+  }, [value, focused]);
+  const commitDraft = () => {
+    const trimmed = draft.trim();
+    const next = normalizeStoryHistoryRawLimit(trimmed === "" ? undefined : trimmed);
+    onCommit(next);
+    setDraft(String(next));
+  };
+  return (
+    <label>
+      <span>最近历史条数（0 = 不传，默认 {DEFAULT_STORY_HISTORY_RAW_LIMIT}）</span>
+      <input
+        type="number"
+        min={0}
+        max={MAX_STORY_HISTORY_RAW_LIMIT}
+        step={1}
+        inputMode="numeric"
+        value={draft}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); commitDraft(); }}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+      />
+    </label>
+  );
+}
+
+function StoryHistoryBudgetInput({ value, onCommit }: { value: number; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setDraft(String(value));
+  }, [value, focused]);
+  const commitDraft = () => {
+    const parsed = draft.trim() === "" ? 0 : Number(draft);
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    const next = Math.min(1_000_000, Math.max(0, Math.trunc(parsed)));
+    onCommit(next);
+    setDraft(String(next));
+  };
+  return (
+    <label>
+      <span>完整原文 Token 上限（0 = 不限制）</span>
+      <input
+        type="number"
+        min={0}
+        max={1000000}
+        step={1000}
+        inputMode="numeric"
+        value={draft}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); commitDraft(); }}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+      />
+    </label>
   );
 }
 
@@ -453,6 +547,8 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
     patchRepo({ quickInputSchemes: repo.quickInputSchemes.map((item) => item.id === quickInputActive.id ? { ...item, ...updates } : item) });
   };
   const [wallpaperOpen, setWallpaperOpen] = useState(false);
+  const [templates, setTemplates] = useState<StorySettingsTemplate[]>(() => loadStorySettingsTemplates());
+  const [templateName, setTemplateName] = useState("");
   const fileRef = useRef<HTMLInputElement | null>(null);
   const fontFileRef = useRef<HTMLInputElement | null>(null);
   const [fontUrlDraft, setFontUrlDraft] = useState(props.uiPrefs.customFontUrl || "");
@@ -599,7 +695,87 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
             <CharLimitInput label="最多字数" value={normalized.maxChars ?? 1500} onCommit={(maxChars) => patchSettings({ maxChars })} />
           </div>
           <label className="story-settings-field"><span>用户人称</span><select value={normalized.userPerspective} onChange={(event) => patchSettings({ userPerspective: event.target.value as StoryCharacterSettings["userPerspective"] })}><option value="second">第二人称“你”</option><option value="third">第三人称“TA”</option><option value="username">使用用户名“{props.userName}”</option></select></label>
+          <label className="story-settings-field">
+            <span>剧情历史注入方式</span>
+            <select value={normalized.storyHistoryMode || "raw"} onChange={(event) => patchSettings({ storyHistoryMode: event.target.value === "memory" ? "memory" : "raw" })}>
+              <option value="raw">完整原文（推荐）</option>
+              <option value="memory">记忆压缩（按短期/长期/核心记忆）</option>
+            </select>
+          </label>
+          <p className="story-settings-note">剧情历史只会把最近 N 条本分线消息送进提示词，避免旧剧情无限累积；0 = 不传历史。原文模式会保留这 N 条的完整正文，不再被全局短期记忆截断值裁掉；剧情摘要仍进入项目统一的短期时间轴、长期记忆和核心记忆。多人剧情的其他角色记忆仍按下方注入开关与条数去重注入。</p>
+          <div className="story-number-grid">
+            <StoryHistoryRawLimitInput value={normalized.storyHistoryRawLimit ?? DEFAULT_STORY_HISTORY_RAW_LIMIT} onCommit={(storyHistoryRawLimit) => patchSettings({ storyHistoryRawLimit })} />
+            {(normalized.storyHistoryMode || "raw") === "raw" && (
+              <StoryHistoryBudgetInput value={normalized.storyHistoryTokenBudget ?? 0} onCommit={(storyHistoryTokenBudget) => patchSettings({ storyHistoryTokenBudget })} />
+            )}
+          </div>
           <ProseStyleEditor schemes={repo.proseStyleSchemes} activeId={normalized.activeProseStyleSchemeId!} onChange={(proseStyleSchemes, activeProseStyleSchemeId) => { patchRepo({ proseStyleSchemes }); patchSettings({ activeProseStyleSchemeId }); }} />
+        </SettingCard>
+
+        <SettingCard title="生成设置模板" hint="存几套常用设置，新建剧情时自动套用勾选的那几套">
+          <div className="story-settings-field">
+            <span>新模板名称</span>
+            <input value={templateName} onChange={(event) => setTemplateName(event.target.value)} placeholder="例如：长篇慢热 / 短打日常" />
+          </div>
+          <button
+            type="button"
+            className="story-settings-primary"
+            style={{ width: "100%", marginTop: 10 }}
+            disabled={!templateName.trim()}
+            onClick={() => {
+              if (!templateName.trim()) return;
+              createStorySettingsTemplate(templateName, normalized);
+              setTemplateName("");
+              setTemplates(loadStorySettingsTemplates());
+            }}
+          >
+            把当前设置存为模板
+          </button>
+          {templates.length ? (
+            <div className="story-custom-entry-list" style={{ marginTop: 12 }}>
+              {templates.map((template) => (
+                <div key={template.id}>
+                  <label className="story-custom-entry-title" style={{ gridTemplateColumns: "19px 1fr" }}>
+                    <input
+                      type="checkbox"
+                      checked={template.useForNewSessions}
+                      aria-label={`新建剧情时使用「${template.name}」`}
+                      onChange={(event) => {
+                        updateStorySettingsTemplate(template.id, { useForNewSessions: event.target.checked });
+                        setTemplates(loadStorySettingsTemplates());
+                      }}
+                    />
+                    <input
+                      value={template.name}
+                      aria-label={`模板名称（${template.name}）`}
+                      onChange={(event) => {
+                        updateStorySettingsTemplate(template.id, { name: event.target.value });
+                        setTemplates(loadStorySettingsTemplates());
+                      }}
+                    />
+                  </label>
+                  <p className="story-settings-note">{describeTemplate(template)}</p>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                    <button type="button" className="story-settings-mini-add" onClick={() => props.onSettingsChange({ ...normalized, ...template.settings })}>套用到当前剧情</button>
+                    <button type="button" className="story-settings-mini-add" onClick={() => { updateStorySettingsTemplate(template.id, { settings: snapshotStorySettings(normalized) }); setTemplates(loadStorySettingsTemplates()); }}>用当前设置更新</button>
+                    <button
+                      type="button"
+                      className="story-settings-mini-add"
+                      style={{ color: "#ef4444" }}
+                      onClick={() => {
+                        if (!window.confirm(`删除模板「${template.name}」？`)) return;
+                        deleteStorySettingsTemplate(template.id);
+                        setTemplates(loadStorySettingsTemplates());
+                      }}
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : <p className="story-settings-empty">还没有模板。填个名字，把当前的预设设置和生成设置存下来。</p>}
+          <p className="story-settings-note">勾选「新建剧情时使用」的模板，会在给新角色新建剧情时按顺序套用；已有剧情请点「套用到当前剧情」。</p>
         </SettingCard>
 
         <SettingCard title="语音与播放">

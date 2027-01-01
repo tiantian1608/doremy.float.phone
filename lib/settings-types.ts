@@ -1,3 +1,5 @@
+import type { MemoryConfig } from "./memory-types";
+
 export type SettingItemMeta = {
     id: string;
     name: string;
@@ -162,6 +164,8 @@ export type ApiConfig = {
     enableImageRecognition: boolean;
     enableImageGeneration: boolean;
     preventEmptyGenerateRambling?: boolean;
+    /** 「防胡言乱语」续写压制提示的自定义文本；留空用内置默认，可在 API 设置里改。 */
+    emptyGenerateContinuationPrompt?: string;
 };
 
 // --- VoiceApiConfig (migrated from voice-settings.tsx) ---
@@ -341,6 +345,8 @@ export type CharacterBinding = {
     characterId: string;
     defaults: BindingSlot;
     appOverrides: Partial<Record<string, BindingSlot>>;
+    /** 角色专属的完整记忆设置（记忆截断值、来源开关、自动总结、提示词等）；未设置时继承全局默认。 */
+    memoryConfig?: MemoryConfig;
 };
 
 // Overall binding configuration
@@ -470,6 +476,8 @@ export type InternalCapabilityConfig = {
     id: string;
     name: string;
     description: string;
+    /** 用户手动改过描述；内置升级时不要覆盖。 */
+    descriptionCustomized?: boolean;
     enabled: boolean;
     mode: InternalCapabilityMode;
     createdAt: number;

@@ -38,6 +38,8 @@ export type LifeEngineSettings = {
   maxConsecutiveActionOnly?: 0 | 1 | 2;
   /** 生活输出格式异常时是否自动修复重试一次。 */
   enableLifeFormatRepair?: boolean;
+  /** 「现场更新」写进生活观察记录的节流间隔（角色回合数）。现场描述本身每轮实时更新（同一次调用）。默认 5。 */
+  sceneDescriptionInterval?: number;
   /** 角色按日程移动时偶尔临时改去别处；只改变实际位置，不改日程。默认开启。 */
   enableSpontaneousDeviation?: boolean;
   /** 每个角色每天「临时起意」的次数上限（1~5）。默认 2。 */
@@ -144,10 +146,12 @@ export const DEFAULT_LIFE_ENGINE_SETTINGS: LifeEngineSettings = {
   recordChatActivity: true,
   enableAmbientDetails: true,
   enableProactiveSceneMessages: true,
-  proactiveSceneIntervalMinutes: 5,
-  proactiveSceneIntervalMaxMinutes: 15,
+  proactiveSceneIntervalMinutes: 1,
+  proactiveSceneIntervalMaxMinutes: 3,
   enableLifeMessageNotifications: true,
-  proactiveSceneSilenceMinutes: 10,
+  proactiveSceneSilenceMinutes: 1,
+  /** 现场描述每轮更新；这个间隔只控制「现场更新」观察记录多久写一条，避免刷屏。 */
+  sceneDescriptionInterval: 5,
   autoGenerateSceneImages: false,
   sceneImageCount: 1,
   sceneImageStyle: "温暖自然的生活感，电影级构图，表情与动作自然，保持角色外观一致",
@@ -246,6 +250,8 @@ export type LifeActorState = {
   manualPinned?: boolean;
   /** Online chat temporarily wakes a sleeping character for 20 minutes; schedule remains unchanged. */
   onlineChatAwakeUntil?: string | null;
+  /** 现场互动/手动叫醒后保持清醒的截止时间；期间不再被睡眠日程拦截，原日程不改写。 */
+  sceneAwakeUntil?: string | null;
   updatedAt: string;
 };
 
@@ -284,10 +290,20 @@ export type LifeSceneImage = {
   sceneId: string;
   mediaRef: string;
   prompt: string;
+  /** 用户这次真正填写/可编辑的补充提示词；重新生成时用它回填，而不是整段内部提示词。 */
+  customPrompt?: string;
   participantIds: string[];
   createdAt: string;
   status: "active" | "archived";
   alt?: string;
+};
+
+export type LifeSceneImageBrief = {
+  /** AI 专为生图写的单帧画面描述。 */
+  prompt: string;
+  /** 这一帧实际出镜的角色/用户名字；用户为“用户本人”。 */
+  participants: string[];
+  updatedAt?: string;
 };
 
 export type LifeSceneState = {
@@ -301,9 +317,15 @@ export type LifeSceneState = {
   eventId?: string;
   participants: LifeSceneParticipant[];
   lastSettledEventIds: string[];
+  /** 最近一轮 AI 输出的生图简报；生图优先用它和 participants，而不是靠名字猜。 */
+  imageBrief?: LifeSceneImageBrief;
   images?: LifeSceneImage[];
   /** AI-maintained summary of what is currently true in this specific scene; separate from the location dossier and raw chat log. */
   currentDescription?: string;
+  /** 当前现场描述最后更新时间（ISO）；提示词据此判断描述是否已经过时。 */
+  currentDescriptionUpdatedAt?: string;
+  /** 角色回合计数：用于按 sceneDescriptionInterval 节流「现场更新」观察记录；描述本身每轮更新。 */
+  sceneDescriptionTurnCount?: number;
   /** Last scene-state fingerprint successfully auto-rendered; prevents duplicate cost after reopening. */
   lastAutoImageFingerprint?: string;
 };

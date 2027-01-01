@@ -10,8 +10,9 @@ import {
 import { resolveUserIdentity } from "./settings-storage";
 import { loadCharacters, saveCharacters } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { noteAutoBackupActivity } from "./auto-backup";
 import { emitChatPluginEvent, runChatPluginTransformSync } from "./chat-plugin-hooks";
-import { parseAIResponse } from "./rich-message-parser";
+import { extractPetBubble, parseAIResponse } from "./rich-message-parser";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply } from "./chat-avatar-intent";
 import { appendLifeTimelineEntry, loadVirtualLifeState, saveVirtualLifeState } from "./life/life-storage";
@@ -87,6 +88,14 @@ export type ChatSession = {
      * 关掉就只调一次 API，那一轮没摘要（不进短期记忆的事件流）。按次计费的接口想省一半调用时关它。
      */
     offlineSummaryRetry?: boolean;
+    /** @deprecated 旧版线下历史注入方式；新会话改用下面两个双拼条数字段。 */
+    offlineHistoryMode?: "raw" | "summary";
+    /** @deprecated 旧版线下历史总轮数上限；新会话改用下面两个双拼条数字段。 */
+    offlineHistoryLimit?: number;
+    /** 线下历史最近多少轮传完整原文（0 = 不传原文，未设置默认 2 轮）。 */
+    offlineRawHistoryCount?: number;
+    /** 原文轮次之前再注入多少轮摘要（0 = 不传更早摘要，未设置默认 8 轮）。 */
+    offlineSummaryHistoryCount?: number;
     /**
      * 角色专属提示音（私聊聊天信息里设置）。按种类覆盖全局聊天信息里的同名配置：
      * 会话里显式设置的字段优先，其余（音频来源、子开关等）继承全局；群聊暂无设置入口。
@@ -151,6 +160,7 @@ export type ChatMessage = {
         | "xiaohongshu_note_share"
         | "gift"
         | "contact_card"
+        | "family_card"
         | "app_card"
         | "tool_notice"
         | "tool_call"
@@ -188,6 +198,13 @@ export type ChatMessage = {
         pokeSender?: string;      // 拍一拍发起人名字
         pokeTarget?: string;      // 拍一拍目标名字
         contactCardName?: string; // 名片被推荐人名字（渲染时按推荐人同世界实时解析，未建档也可成卡）
+        familyCardId?: string;
+        familyCardLabel?: string;
+        familyCardMonthlyLimit?: number;
+        familyCardIssuerType?: "user" | "character";
+        familyCardBeneficiaryType?: "user" | "character";
+        familyCardIssuerName?: string;
+        familyCardClaimStatus?: "pending" | "accepted" | "declined";
         senderName?: string;      // 转账发起人显示名（群聊）
         recipientId?: string;     // 转账收款人角色 ID
         recipientName?: string;   // 转账收款人显示名
@@ -196,6 +213,7 @@ export type ChatMessage = {
         walletTransactionId?: string; // 发送红包/转账时扣款流水
         walletRefundTransactionId?: string; // 被拒收/退回时退款流水
         walletDepositTransactionId?: string; // 领取红包/转账时入账流水
+        characterLedgerTransactionId?: string; // 角色发起转账/红包时角色账本扣款流水
         shoppingGiftId?: string; // 购物订单中的可送礼物实例 ID
         giftOrderId?: string;    // 礼物来源订单 ID
         giftItemId?: string;     // 礼物来源商品 ID
@@ -269,6 +287,7 @@ export type ChatMessage = {
         memoryReason?: string;    // 记忆写入原因
         memoryImportance?: number;// 记忆写入重要性
         memoryRequestStatus?: "pending" | "approved" | "ignored";
+        memoryRequestId?: string;
         /** 角色发起的线下见面邀请。 */
         meetingInviteStatus?: "pending" | "accepted" | "declined";
         meetingInviteCharacterId?: string;
@@ -332,11 +351,15 @@ export type ChatMessage = {
         shortTermMemoryEvent?: boolean;
         /** 短期时间线事件的来源标识，用于区分匿名提问箱等独立事件。 */
         shortTermMemorySource?: "anonymous_qa" | string;
+        /** 桌宠互动留痕：动作与合并后的次数；连着做同一个动作时并入同一条。 */
+        petEvent?: { event: string; count: number };
     };
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
     statusRegionMode?: "custom"; // 该消息生成时会话处于自定义状态栏模式（缺省=原生渲染）
     innerMonologue?: string; // AI inner monologue content from [内心] tags
+    /** 角色在同一条回复里给出的桌面短气泡（来自 [气泡] 标签）；只给桌宠显示，不渲染进聊天。 */
+    petBubble?: string;
     reasoningText?: string; // 模型思维链（reasoning/CoT）内容，挂在回复批次的第一条气泡上
     stateValues?: StateValue[]; // parsed character state values from inner monologue
     // 本轮回复实际输出的状态值（未合并历史）。undefined = 旧数据（渲染时回退到 stateValues）；
@@ -1044,9 +1067,13 @@ function normalizeChatSessions(sessions: ChatSession[]): NormalizedSessionList {
             _contactsCache,
             new Set(loadCharacters().map(character => character.id)),
         );
-        const item = id === session.id && contactId === session.contactId && characterId === session.characterId
+        // 私聊会话的 contactId 历史上既可能是 Character.id 也可能是 ChatContact.id。
+        // 统一落成 Character.id，旧版消息列表、头像解析以及后续新功能都只认这一种；
+        // 联系人表仍保留 contact_... 记录，不影响添加/删除联系人。
+        const normalizedContactId = !session.isGroup && characterId ? characterId : contactId;
+        const item = id === session.id && normalizedContactId === session.contactId && characterId === session.characterId
             ? session
-            : { ...session, id, contactId, ...(characterId ? { characterId } : {}) };
+            : { ...session, id, contactId: normalizedContactId, ...(characterId ? { characterId } : {}) };
         if (!characterId && "characterId" in item) delete (item as ChatSession).characterId;
         const existing = byId.get(id);
         if (!existing) {
@@ -1427,6 +1454,36 @@ export function isChatStorageHydrated(): boolean {
     return _hydrated;
 }
 
+/**
+ * 导入备份直接写了 IndexedDB，内存里的会话/联系人/消息缓存还是导入前的旧数据。
+ * 导入完成后立刻重新从库里读一遍，否则任何一次聊天写入（例如通知写入）
+ * 都会拿旧缓存把刚导入的会话表盖掉。
+ */
+export async function rehydrateChatStorageFromDb(): Promise<void> {
+    if (typeof window === "undefined") return;
+    try {
+        const data = await initChatDb();
+        const normalizedToolHistory = normalizeLegacyTextToolHistory(data.messages);
+        _messagesCache = normalizedToolHistory.items;
+        if (normalizedToolHistory.changedMessages.length > 0) {
+            dbPutMessages(normalizedToolHistory.changedMessages);
+        }
+        let normalizedContacts = normalizeChatContacts(data.contacts);
+        _contactsCache = normalizedContacts.items;
+        const normalizedSessions = normalizeChatSessions(data.sessions);
+        const redirectedMessages = redirectMessagesToPreferredSessions(normalizedSessions.redirects);
+        const refreshedSessions = refreshSessionPreviewMetadata(normalizedSessions.items);
+        normalizedContacts = restoreContactsForPrivateSessions(normalizedContacts.items, normalizedSessions.items);
+        _contactsCache = normalizedContacts.items;
+        _sessionsCache = refreshedSessions.items;
+        if (normalizedContacts.changed) dbReplaceContacts(normalizedContacts.items);
+        if (normalizedSessions.changed || redirectedMessages > 0 || refreshedSessions.changed) dbReplaceSessions(refreshedSessions.items);
+        _hydrated = true;
+    } catch (error) {
+        console.warn("[ChatStorage] rehydrate after import failed:", error);
+    }
+}
+
 function _loadAllMessages(): ChatMessage[] {
     return _messagesCache;
 }
@@ -1652,6 +1709,23 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         newMsg = pluginResult.message;
     }
 
+    // [气泡] 是角色同一条回复里的桌面短台词：从正文剥掉，只交给桌宠显示。
+    // 兼容所有落库路径（聊天室前台、后台追问、推送回端、语音/视频通话等）；
+    // 同一回复批次只挂一条，避免多段消息把同一句气泡重复弹出。
+    if (newMsg.role === "assistant") {
+        const fromContent = newMsg.content ? extractPetBubble(newMsg.content) : null;
+        if (fromContent && fromContent.cleaned !== newMsg.content) newMsg.content = fromContent.cleaned;
+        const bubble = fromContent?.bubble
+            || (newMsg.rawResponseText ? extractPetBubble(newMsg.rawResponseText).bubble : undefined);
+        if (bubble && !newMsg.petBubble) {
+            const batch = newMsg.responseBatchId;
+            const batchAlreadyHasBubble = !!batch && _messagesCache.some(item =>
+                item.sessionId === newMsg.sessionId && item.responseBatchId === batch && !!item.petBubble
+            );
+            if (!batchAlreadyHasBubble) newMsg.petBubble = bubble;
+        }
+    }
+
     // 仿真拉黑（私聊）：用户把角色拉黑后，角色发出去的消息会被用户拒收——
     // 角色消息标记 rejected（界面上显示仿微信红色感叹号 + 拒收提示）；
     // 用户自己发的消息正常送达，不带任何标记。统一在这里处理，
@@ -1707,6 +1781,10 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
 
     if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent(CHAT_MESSAGE_PUSHED_EVENT, { detail: { message: newMsg } }));
+    }
+    // 聊天消息也计入自动备份的「活动次数」（工具调用占位/系统条目不算，只算真实消息和图片卡片）。
+    if (newMsg.role === "user" || (newMsg.role === "assistant" && (Boolean(String(newMsg.content || "").trim()) || Boolean(newMsg.mediaType)))) {
+        noteAutoBackupActivity("message");
     }
     emitChatPluginEvent("message.persisted", { message: newMsg });
 
